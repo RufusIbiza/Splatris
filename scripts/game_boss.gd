@@ -10,6 +10,43 @@ var ai_stuck_counter: int = 0
 
 var ai_target_x: int = 4
 var ai_target_rot: int = 0
+var ai_will_hold: bool = false  # decided during planning, executed in THINKING state
+
+# ---------------- AI DIFFICULTY TUNING ----------------
+# The AI's *brain* (move selection) is always maximal. Difficulty is controlled
+# purely by how fast it reacts and how fast it executes its moves. Higher delays
+# = easier (early levels); the delays shrink toward the MIN floors as the level
+# climbs, turning the AI formidable.
+#
+# Reaction time: pause before the AI starts acting on a freshly spawned piece.
+const AI_REACT_MAX: float = 0.65   # Level 1 (slow, forgiving)
+const AI_REACT_MIN: float = 0.06   # High level (near-instant)
+const AI_REACT_STEP: float = 0.06  # Reduction per level
+
+# Move interval: time between individual rotations/horizontal steps (input rate).
+const AI_MOVE_MAX: float = 0.24
+const AI_MOVE_MIN: float = 0.02
+const AI_MOVE_STEP: float = 0.025
+
+# Drop confirm: pause once aligned before committing the hard drop.
+const AI_DROP_MAX: float = 0.20
+const AI_DROP_MIN: float = 0.03
+const AI_DROP_STEP: float = 0.02
+
+# ---------------- AI HEURISTIC WEIGHTS ----------------
+# Tuned so the AI keeps a flat, hole-free stack and, above all, hunts the
+# multi-line clears that push the equator (its win path). Single-line clears
+# earn almost nothing, so the AI hoards rows for doubles/triples/tetrises and
+# only downstacks a single when survival demands it.
+const W_LINE_CLEAR: float = 25.0    # Value per cleared line (mostly for survival)
+const W_EQUATOR_PUSH: float = 850.0 # Value per row the equator advances on THIS move
+const W_EQUATOR_STATE: float = 90.0 # Value for every row the equator has already advanced
+const W_AGG: float = 7.0            # Penalty per unit of aggregate stack height
+const W_HOLES: float = 150.0        # Penalty per trapped empty cell
+const W_BUMP: float = 7.0           # Penalty per unit of surface bumpiness
+const W_DANGER: float = 75.0        # Extra penalty for stacking toward the spawn zone
+const AI_LOOKAHEAD_CANDIDATES: int = 6 # Top current placements re-scored with the next piece
+const AI_LOOKAHEAD_WEIGHT: float = 0.6 # Blend: how much the next-piece outcome counts
 
 # Level progression
 var level: int = 1
@@ -67,6 +104,7 @@ func _ready() -> void:
 	board.game_over.connect(_on_board_game_over)
 	board.score_changed.connect(_on_score_changed)
 	board.piece_spawned.connect(_on_board_piece_spawned)
+	board.equator_shifted.connect(_on_equator_shifted)
 
 	# 3. Create HUD & UI
 	_create_hud()
@@ -102,7 +140,7 @@ func _create_hud() -> void:
 	
 	# Controls help panel (Left Side)
 	var help_lbl = Label.new()
-	help_lbl.text = "YOUR CONTROLS (P1):\n\nZ : Move Left\nX : Move Right\n' : Rotate Right\n/ : Rotate Left\nSpace : Soft Drop\nEnter : Hard Drop"
+	help_lbl.text = "YOUR CONTROLS (P1):\n\nZ : Move Left\nX : Move Right\n' : Rotate Right\n/ : Rotate Left\nSpace : Soft Drop\nEnter : Hard Drop\n. : Hold Piece"
 	help_lbl.position = Vector2(20, 100)
 	help_lbl.add_theme_font_size_override("font_size", 15)
 	help_lbl.add_theme_color_override("font_color", Color(0.7, 0.7, 0.8))
@@ -226,15 +264,22 @@ func _process(delta: float) -> void:
 		ai_state_timer += delta
 		match ai_state:
 			AIState.THINKING:
-				# Human reaction time delay (scaled down slightly by level)
-				var think_delay = max(0.12, 0.28 - (level - 1) * 0.03)
-				if ai_state_timer >= think_delay:
-					ai_state = AIState.MOVING
-					ai_state_timer = 0.0
+				# Reaction time delay (long at low levels, near-instant at high levels)
+				if ai_state_timer >= _ai_react_time():
+					if ai_will_hold and board.p2_can_hold:
+						# Execute the hold decision. hold_piece emits piece_spawned,
+						# which re-enters this callback and replans for the new piece.
+						# p2_can_hold is then false, so _ai_should_hold returns false
+						# and we proceed to MOVING normally after the second THINKING.
+						ai_will_hold = false
+						board.hold_piece(2)
+					else:
+						ai_will_hold = false
+						ai_state = AIState.MOVING
+						ai_state_timer = 0.0
 			AIState.MOVING:
 				# Input execution delay (simulates key tapping rate)
-				var move_delay = max(0.03, 0.06 - (level - 1) * 0.005)
-				if ai_state_timer >= move_delay:
+				if ai_state_timer >= _ai_move_interval():
 					ai_state_timer = 0.0
 					
 					var prev_pos = board.p2_pos
@@ -264,8 +309,7 @@ func _process(delta: float) -> void:
 							ai_stuck_counter = 0
 			AIState.ALIGNED:
 				# Mini drop confirmation delay
-				var drop_delay = max(0.04, 0.1 - (level - 1) * 0.01)
-				if ai_state_timer >= drop_delay:
+				if ai_state_timer >= _ai_drop_delay():
 					board.drop_piece(2, true)
 
 func _process_player_inputs(delta: float) -> void:
@@ -328,117 +372,240 @@ func _step_ai_movement() -> void:
 		# Aligned! Drop the piece (rises up)
 		board.drop_piece(2, true)
 
-# Smart Tetris AI calculation for Player 2 (falls UP)
+# ---------------- AI TIMING (difficulty by speed, not skill) ----------------
+func _ai_react_time() -> float:
+	return max(AI_REACT_MIN, AI_REACT_MAX - (level - 1) * AI_REACT_STEP)
+
+func _ai_move_interval() -> float:
+	return max(AI_MOVE_MIN, AI_MOVE_MAX - (level - 1) * AI_MOVE_STEP)
+
+func _ai_drop_delay() -> float:
+	return max(AI_DROP_MIN, AI_DROP_MAX - (level - 1) * AI_DROP_STEP)
+
+# When P1 clears lines the equator can shift, changing P2's play area and where
+# lines complete. Re-plan the current piece against the new board immediately.
+func _on_equator_shifted(_new_equator: int) -> void:
+	if board and board.active and board.p2_shape != "":
+		calculate_ai_move()
+		# If we were about to drop, step back to repositioning for the new layout.
+		if ai_state == AIState.ALIGNED:
+			ai_state = AIState.MOVING
+			ai_state_timer = 0.0
+		ai_stuck_counter = 0
+
+# Returns the best single-placement score for `shape` on the current board,
+# used to compare current vs. held piece without running the full lookahead.
+func _score_best_for(shape: String) -> float:
+	if shape == "":
+		return -INF
+	var best = -INF
+	var base_grid = _copy_grid(board.grid)
+	for r in range(4):
+		for x in range(Global.COLS):
+			var res = _simulate_placement(base_grid, board.equator, shape, r, x)
+			if not res["valid"]:
+				continue
+			var s = _score_state(res["grid"], res["eq"]) + _clear_reward(res["lines"])
+			if s > best:
+				best = s
+	return best
+
+# Decide whether using hold would meaningfully improve the AI's position.
+# Compares the best single-placement score for the current piece vs. what would
+# enter play if hold is used. Only recommends hold when the gain is substantial,
+# or when the held piece would complete more lines than the current one.
+func _ai_should_hold() -> bool:
+	if not board.p2_can_hold or board.p2_shape == "":
+		return false
+	# What piece would enter play if we hold right now?
+	var candidate: String
+	if board.p2_hold_shape != "":
+		candidate = board.p2_hold_shape
+	else:
+		var upcoming = board.get_next_shapes(2, 1)
+		if upcoming.is_empty():
+			return false
+		candidate = upcoming[0]
+	# Never cycle the same piece back in immediately
+	if candidate == board.p2_shape:
+		return false
+	var current_score = _score_best_for(board.p2_shape)
+	var hold_score   = _score_best_for(candidate)
+	# Use hold when the candidate is meaningfully better, or clears more lines.
+	return hold_score > current_score + 650.0
+
+# Formidable Tetris AI for Player 2 (falls UP). Evaluates every rotation/column,
+# simulates the landing, and scores the resulting board with a tuned heuristic.
 func calculate_ai_move() -> void:
 	if board.p2_shape == "":
 		return
-		
-	var best_score = -999999.0
-	var best_x = 4
-	var best_rot = 0
-	
-	# Test all rotations
+
+	var base_grid = _copy_grid(board.grid)
+	var base_eq = board.equator
+	var upcoming = board.get_next_shapes(2, 1)
+	var next_piece = upcoming[0] if upcoming.size() > 0 else ""
+
+	# Phase 1: score every placement of the CURRENT piece on its own.
+	var candidates := []
 	for r in range(4):
-		var offsets = Global.get_rotated_offsets(board.p2_shape, r)
-		
-		# Test all valid columns
 		for x in range(Global.COLS):
-			# Validate X boundaries
-			var valid_col = true
-			for offset in offsets:
-				var cx = x + offset.x
-				if cx < 0 or cx >= Global.COLS:
-					valid_col = false
-					break
-			if not valid_col:
+			var res = _simulate_placement(base_grid, base_eq, board.p2_shape, r, x)
+			if not res["valid"]:
 				continue
-				
-			# Test if spawn position collides
-			if board.check_collision(board.p2_shape, Vector2i(x, board.p2_pos.y), r, 2):
-				continue
-				
-			# Find where the piece lands (moving UP, -Y)
-			var test_y = board.p2_pos.y
-			while not board.check_collision(board.p2_shape, Vector2i(x, test_y - 1), r, 2):
-				test_y -= 1
-				
-			# Base score: incentivize locking closer to the equator (smaller Y coordinates)
-			var score = 0.0
-			
-			# 1. Simulate locked heights for P2 (stacking downwards from equator to 23)
-			# Find the maximum Y index containing blocks in each column to get height
-			var heights = []
-			for cx in range(Global.COLS):
-				var h = 0
-				for cy in range(board.equator, Global.ROWS):
-					var has_block = board.grid[cy][cx] != null
-					for offset in offsets:
-						if x + offset.x == cx and test_y + offset.y == cy:
-							has_block = true
-							break
-					if has_block:
-						h = cy - board.equator + 1 # Stack height measured downwards
-				heights.append(h)
-				
-			var max_height = heights.max()
-			score -= pow(max_height, 2.0) * 3.0 # Quadratic penalty for stack height as it gets closer to spawn
-			
-			# Spawn blockage check: placing a block directly in the P2 spawn footprint is fatal
-			var blocks_spawn = false
-			for offset in offsets:
-				var cell = Vector2i(x, test_y) + offset
-				# P2 spawn footprint covers Y=23 (X from 3 to 6) and Y=22 (X from 3 to 5)
-				if (cell.y == 23 and cell.x >= 3 and cell.x <= 6) or (cell.y == 22 and cell.x >= 3 and cell.x <= 5):
-					blocks_spawn = true
-					break
-			if blocks_spawn:
-				score -= 99999.0
-			
-			# 2. Hole Penalty: count all unique trapped empty cells under the stack
-			var holes = 0
-			for cx in range(Global.COLS):
-				var maxY = board.equator + heights[cx] - 1
-				for cy in range(board.equator, maxY):
-					var is_empty = board.grid[cy][cx] == null
-					if is_empty:
-						for offset in offsets:
-							if x + offset.x == cx and test_y + offset.y == cy:
-								is_empty = false
-								break
-					if is_empty:
-						holes += 1
-			score -= holes * 200.0 # Heavy penalty for trapping holes
-			
-			# 3. Bumpiness Penalty: keep stack flat
-			var bumpiness = 0
-			for cx in range(Global.COLS - 1):
-				bumpiness += abs(heights[cx] - heights[cx + 1])
-			score -= bumpiness * 4.0
-			
-			# 4. Line Clears Reward: encourage completing lines
-			var lines_cleared_sim = 0
-			for cy in range(board.equator, Global.ROWS):
-				var row_full = true
-				for cx in range(Global.COLS):
-					var has_block = board.grid[cy][cx] != null
-					for offset in offsets:
-						if x + offset.x == cx and test_y + offset.y == cy:
-							has_block = true
-							break
-					if not has_block:
-						row_full = false
-						break
-				if row_full:
-					lines_cleared_sim += 1
-			score += lines_cleared_sim * 300.0
-			
-			if score > best_score:
-				best_score = score
-				best_x = x
-				best_rot = r
-				
+			res["score"] = _score_state(res["grid"], res["eq"]) + _clear_reward(res["lines"])
+			res["x"] = x
+			res["rot"] = r
+			candidates.append(res)
+
+	if candidates.is_empty():
+		return # No legal placement (AI is doomed anyway) - keep previous target.
+
+	# Phase 2: re-score the strongest candidates using the known next piece, so
+	# the AI can deliberately set up the multi-line clears that push the equator.
+	candidates.sort_custom(func(a, b): return a["score"] > b["score"])
+	var best_score = -INF
+	var best_x = candidates[0]["x"]
+	var best_rot = candidates[0]["rot"]
+	var limit = min(AI_LOOKAHEAD_CANDIDATES, candidates.size())
+	for i in range(limit):
+		var c = candidates[i]
+		var total = c["score"]
+		if next_piece != "":
+			var best_next = -INF
+			for r2 in range(4):
+				for x2 in range(Global.COLS):
+					var res2 = _simulate_placement(c["grid"], c["eq"], next_piece, r2, x2)
+					if not res2["valid"]:
+						continue
+					var s2 = _score_state(res2["grid"], res2["eq"]) + _clear_reward(res2["lines"])
+					if s2 > best_next:
+						best_next = s2
+			if best_next > -INF:
+				total = c["score"] * (1.0 - AI_LOOKAHEAD_WEIGHT) + best_next * AI_LOOKAHEAD_WEIGHT
+		if total > best_score:
+			best_score = total
+			best_x = c["x"]
+			best_rot = c["rot"]
+
 	ai_target_x = best_x
 	ai_target_rot = best_rot
+
+func _copy_grid(src: Array) -> Array:
+	var g: Array = []
+	for row in src:
+		g.append(row.duplicate())
+	return g
+
+# Collision test for a P2 piece against an arbitrary grid/equator (falls UP).
+func _collides(grid_state: Array, eq: int, offsets: Array, pos: Vector2i) -> bool:
+	for o in offsets:
+		var cell = pos + o
+		if cell.x < 0 or cell.x >= Global.COLS:
+			return true
+		if cell.y < eq:
+			return true # hit the equator boundary
+		if cell.y >= Global.ROWS:
+			continue # allowed to poke past the spawn edge
+		if grid_state[cell.y][cell.x] != null:
+			return true
+	return false
+
+# Drop `shape` (rotation `rot`) in column-position `x` onto a copy of the given
+# board, lock it, resolve line clears + equator shift, and return the outcome.
+func _simulate_placement(grid_state: Array, eq: int, shape: String, rot: int, x: int) -> Dictionary:
+	var offsets = Global.get_rotated_offsets(shape, rot)
+
+	for o in offsets:
+		var cx = x + o.x
+		if cx < 0 or cx >= Global.COLS:
+			return {"valid": false}
+	if _collides(grid_state, eq, offsets, Vector2i(x, Global.P2_SPAWN.y)):
+		return {"valid": false}
+
+	var land_y = Global.P2_SPAWN.y
+	while not _collides(grid_state, eq, offsets, Vector2i(x, land_y - 1)):
+		land_y -= 1
+
+	# Suffocating the spawn footprint is fatal for P2 -> never choose it.
+	for o in offsets:
+		var c = Vector2i(x + o.x, land_y + o.y)
+		if (c.y == 23 and c.x >= 3 and c.x <= 6) or (c.y == 22 and c.x >= 3 and c.x <= 5):
+			return {"valid": false}
+
+	var g = _copy_grid(grid_state)
+	for o in offsets:
+		var c = Vector2i(x + o.x, land_y + o.y)
+		if c.y >= 0 and c.y < Global.ROWS:
+			g[c.y][c.x] = board.p2_color
+
+	# Resolve clears (all completed rows here belong to P2's region).
+	var full_rows := []
+	for cy in range(eq, Global.ROWS):
+		var full = true
+		for cx in range(Global.COLS):
+			if g[cy][cx] == null:
+				full = false
+				break
+		if full:
+			full_rows.append(cy)
+
+	var new_eq = eq
+	var lines = full_rows.size()
+	if lines > 0:
+		full_rows.sort()
+		full_rows.reverse()
+		for cy in full_rows:
+			g.remove_at(cy)
+		for i in range(lines):
+			g.append(board._make_empty_row())
+		new_eq = max(eq - Global.equator_shift_for_lines(lines), 2)
+
+	return {"valid": true, "grid": g, "eq": new_eq, "lines": lines}
+
+func _clear_reward(lines: int) -> float:
+	return lines * W_LINE_CLEAR + Global.equator_shift_for_lines(lines) * W_EQUATOR_PUSH
+
+# Score a static board (no active piece) from P2's point of view.
+func _score_state(grid_state: Array, eq: int) -> float:
+	var heights := []
+	heights.resize(Global.COLS)
+	for cx in range(Global.COLS):
+		var top_occ = -1
+		for cy in range(eq, Global.ROWS):
+			if grid_state[cy][cx] != null:
+				top_occ = cy
+		heights[cx] = 0 if top_occ < 0 else (top_occ - eq + 1)
+
+	var agg_height = 0
+	var max_height = 0
+	for h in heights:
+		agg_height += h
+		max_height = max(max_height, h)
+
+	var holes = 0
+	for cx in range(Global.COLS):
+		var maxY = eq + heights[cx] - 1
+		for cy in range(eq, maxY):
+			if grid_state[cy][cx] == null:
+				holes += 1
+
+	var bumpiness = 0
+	for cx in range(Global.COLS - 1):
+		bumpiness += abs(heights[cx] - heights[cx + 1])
+
+	var score = 0.0
+	score -= agg_height * W_AGG
+	score -= holes * W_HOLES
+	score -= bumpiness * W_BUMP
+	# Reward how far the equator has already been pushed toward P1 (lower = better).
+	score += (12 - eq) * W_EQUATOR_STATE
+
+	# Discourage stacking into the spawn zone as the region gets tight.
+	var region = Global.ROWS - eq
+	if max_height >= region - 2:
+		score -= (max_height - (region - 3)) * W_DANGER
+
+	return score
 
 # ----------------- INPUT HANDLING FOR PLAYER 1 PIECE (Top down blocks) -----------------
 func _input(event: InputEvent) -> void:
@@ -455,6 +622,9 @@ func _input(event: InputEvent) -> void:
 				get_viewport().set_input_as_handled()
 			KEY_ENTER, KEY_KP_ENTER:
 				board.drop_piece(1, true) # Hard drop
+				get_viewport().set_input_as_handled()
+			KEY_PERIOD:
+				board.hold_piece(1) # Hold / swap
 				get_viewport().set_input_as_handled()
 
 # ----------------- EVENT CALLBACKS & PROGRESSION -----------------
@@ -497,12 +667,20 @@ func _update_stats_ui() -> void:
 	
 	# Calculate speed percentage based on P1's fall delay
 	var speed_pct = int((1.0 / board.fall_delay) * 100.0)
-	ui_speed_lbl.text = "GRAVITY SPEED: %d%%" % speed_pct
+	# AI speed ramps from its slow starting reaction toward the near-instant floor.
+	var ai_pct = int(clamp(
+		(AI_REACT_MAX - _ai_react_time()) / (AI_REACT_MAX - AI_REACT_MIN) * 100.0,
+		0.0, 100.0))
+	ui_speed_lbl.text = "GRAVITY SPEED: %d%%\nAI SPEED: %d%%" % [speed_pct, ai_pct]
 	
 	ui_score_lbl.text = "YOUR SCORE: %d\nAI SCORE: %d" % [board.p1_score, board.p2_score]
 
 func _on_board_piece_spawned(player: int, shape: String) -> void:
 	if player == 2:
+		# Check hold before planning — if we'll swap in a better piece, plan for
+		# that piece instead. ai_will_hold is executed in the THINKING state so
+		# the reaction delay applies to the hold action too.
+		ai_will_hold = _ai_should_hold()
 		calculate_ai_move()
 		ai_state = AIState.THINKING
 		ai_state_timer = 0.0

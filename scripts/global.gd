@@ -25,27 +25,33 @@ const SHAPES = {
 
 const SHAPE_LIST = ["I", "O", "T", "S", "Z", "J", "L"]
 
-# Colors for block types (used to tint pieces)
+# Single canonical block colors: all P1 blocks are blue, all P2 blocks are pink.
+# Pieces, ghosts, and queues all use these; shape-based colors are gone.
+const P1_BLOCK_COLOR: Color = Color(0.25, 0.65, 1.0)   # electric blue
+const P2_BLOCK_COLOR: Color = Color(1.0,  0.25, 0.65)  # neon pink
+
+# Legacy per-shape color tables kept only so existing code referencing them
+# doesn't crash — they now all return the unified color.
 const COLORS_P1 = {
-	"I": Color(0.0, 0.8, 1.0), # Cyan
-	"O": Color(0.9, 0.9, 0.0), # Yellow
-	"T": Color(0.8, 0.2, 1.0), # Purple
-	"S": Color(0.0, 1.0, 0.4), # Lime Green
-	"Z": Color(1.0, 0.1, 0.3), # Neon Red
-	"J": Color(0.2, 0.4, 1.0), # Electric Blue
-	"L": Color(1.0, 0.6, 0.0)  # Neon Orange
+	"I": P1_BLOCK_COLOR, "O": P1_BLOCK_COLOR, "T": P1_BLOCK_COLOR,
+	"S": P1_BLOCK_COLOR, "Z": P1_BLOCK_COLOR, "J": P1_BLOCK_COLOR, "L": P1_BLOCK_COLOR
+}
+const COLORS_P2 = {
+	"I": P2_BLOCK_COLOR, "O": P2_BLOCK_COLOR, "T": P2_BLOCK_COLOR,
+	"S": P2_BLOCK_COLOR, "Z": P2_BLOCK_COLOR, "J": P2_BLOCK_COLOR, "L": P2_BLOCK_COLOR
 }
 
-# Player 2 colors (shifted slightly to give a warm/hot theme vs P1's cold/neon theme)
-const COLORS_P2 = {
-	"I": Color(1.0, 0.2, 0.6), # Neon Pink
-	"O": Color(1.0, 0.8, 0.0), # Gold
-	"T": Color(1.0, 0.4, 0.0), # Orange-Red
-	"S": Color(0.8, 1.0, 0.0), # Neon Yellow
-	"Z": Color(1.0, 0.0, 0.2), # Bright Crimson
-	"J": Color(0.6, 0.2, 1.0), # Purple-Indigo
-	"L": Color(1.0, 0.5, 0.2)  # Coral
-}
+# How far the equator shifts toward the opponent for a simultaneous line clear.
+# 1 line  -> 0 rows (just clears the line, no territory gain)
+# 2 lines -> 1 row
+# 3 lines -> 2 rows
+# 4 lines -> 4 rows (max reward, incentivising the "tetris")
+func equator_shift_for_lines(n: int) -> int:
+	match n:
+		2: return 1
+		3: return 2
+		4: return 4
+		_: return 0
 
 # Rotate block offsets clockwise by 90 degrees
 func get_rotated_offsets(shape: String, rotation_index: int) -> Array[Vector2i]:
