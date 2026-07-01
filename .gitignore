@@ -1,0 +1,10 @@
+# Godot-specific files
+.godot/
+*.translation
+
+# Mono-specific files (if applicable)
+.mono/
+data_*/
+
+# System files
+.DS_Store

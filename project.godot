@@ -1,0 +1,32 @@
+; Engine configuration file.
+; It's best edited using the editor UI and not directly,
+; since the parameters that go here are not all obvious.
+;
+; Format:
+;   [section] ; section goes between []
+;   param=value ; assign values to parameters
+
+config_version=5
+
+[application]
+
+config/name="Splatris: Gravity Clash"
+run/main_scene="res://scenes/menu.tscn"
+config/features=PackedStringArray("4.7")
+config/features/editor/thread_model.editor_distrib=1
+
+[autoload]
+
+Global="*res://scripts/global.gd"
+SoundManager="*res://scripts/sound_manager.gd"
+
+[display]
+
+window/stretch/mode="canvas_items"
+window/stretch/aspect="expand"
+
+[rendering]
+
+renderer/rendering_method="gl_compatibility"
+renderer/rendering_method.mobile="gl_compatibility"
+environment/defaults/default_clear_color=Color(0.05, 0.05, 0.08, 1)
